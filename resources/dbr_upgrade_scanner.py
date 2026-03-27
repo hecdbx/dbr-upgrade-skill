@@ -2,8 +2,9 @@
 """
 DBR Upgrade Scanner — Automated code analysis for Databricks Runtime upgrades.
 
-Scans Python, SQL, and Scala files for patterns that break or change behavior
-across DBR version transitions. Outputs a structured JSON report.
+Scans Python, SQL, Scala, and Jupyter notebook (.ipynb) files for patterns that
+break or change behavior across DBR version transitions. Outputs a structured
+JSON report.
 
 Usage:
     python3 dbr_upgrade_scanner.py --source-dbr 13.3 --target-dbr 17.3 --path /path/to/code
@@ -604,6 +605,7 @@ FILE_EXTENSIONS = {
     ".sql": ["SQL", "DELTA"],
     ".scala": ["SQL", "CONFIG", "SCALA", "STREAMING", "DELTA"],
     ".java": ["CONFIG", "SCALA"],
+    ".ipynb": ["SQL", "CONFIG", "PYTHON", "STREAMING", "DELTA"],
     ".properties": ["CONFIG"],
     ".cfg": ["CONFIG"],
     ".conf": ["CONFIG"],
@@ -614,6 +616,77 @@ FILE_EXTENSIONS = {
 }
 
 
+def _extract_notebook_cells(filepath: str) -> list[tuple[int, str, str]]:
+    """Extract code cells from a Jupyter notebook (.ipynb).
+
+    Returns a list of (global_line_offset, language, source_text) tuples.
+    The global_line_offset maps cell lines back to an approximate position
+    in the original notebook JSON for reporting purposes.
+
+    Handles:
+    - Python code cells
+    - SQL cells (identified by %%sql / %sql magic or cell metadata)
+    - Scala cells (identified by %%scala / %scala magic)
+    - Databricks-style magic commands (%python, %sql, %scala, %r)
+    """
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            nb = json.load(f)
+    except (OSError, IOError, json.JSONDecodeError):
+        return []
+
+    cells = nb.get("cells", [])
+    results = []
+    # Track approximate line offset within the JSON file.
+    # Each cell header is ~4 JSON lines; we count source lines to accumulate.
+    line_offset = 1
+
+    for cell in cells:
+        cell_type = cell.get("cell_type", "")
+        source_lines = cell.get("source", [])
+        if isinstance(source_lines, str):
+            source_lines = source_lines.splitlines(True)
+
+        if cell_type not in ("code", "raw"):
+            line_offset += len(source_lines) + 4
+            continue
+
+        source_text = "".join(source_lines)
+        if not source_text.strip():
+            line_offset += len(source_lines) + 4
+            continue
+
+        # Detect language from magic commands or cell metadata
+        lang = "python"  # default
+        first_line = source_lines[0].strip() if source_lines else ""
+
+        if first_line.startswith(("%%sql", "%sql", "-- MAGIC %sql")):
+            lang = "sql"
+        elif first_line.startswith(("%%scala", "%scala", "-- MAGIC %scala", "# MAGIC %scala")):
+            lang = "scala"
+        elif first_line.startswith(("%%r", "%r", "# MAGIC %r")):
+            lang = "r"
+            line_offset += len(source_lines) + 4
+            continue  # skip R cells
+
+        # For Databricks notebooks exported as .ipynb, handle MAGIC lines
+        # Strip magic prefixes so patterns can match the actual code
+        cleaned_lines = []
+        for line in source_lines:
+            stripped = line
+            for prefix in ("# MAGIC %sql ", "# MAGIC %python ", "# MAGIC %scala ",
+                           "# MAGIC ", "-- MAGIC %sql ", "-- MAGIC "):
+                if stripped.lstrip().startswith(prefix):
+                    stripped = stripped.lstrip()[len(prefix):]
+                    break
+            cleaned_lines.append(stripped)
+
+        results.append((line_offset, lang, "".join(cleaned_lines)))
+        line_offset += len(source_lines) + 4
+
+    return results
+
+
 def resolve_target(target: str) -> tuple[str, bool]:
     """Resolve target to (dbr_version, is_serverless)."""
     if target.startswith("serverless"):
@@ -621,21 +694,11 @@ def resolve_target(target: str) -> tuple[str, bool]:
     return target, False
 
 
-def scan_file(filepath: str, source: str, target: str, is_serverless: bool) -> list[Finding]:
-    """Scan a single file for breaking change patterns."""
+def _scan_lines(filepath: str, lines: list[str], line_offset: int,
+                applicable_sets: list[str], source: str, target: str,
+                is_serverless: bool) -> list[Finding]:
+    """Scan a list of lines against applicable pattern sets."""
     findings = []
-    ext = Path(filepath).suffix.lower()
-    applicable_sets = FILE_EXTENSIONS.get(ext, [])
-
-    if not applicable_sets:
-        return findings
-
-    try:
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-    except (OSError, IOError):
-        return findings
-
     for set_name, patterns in ALL_PATTERN_SETS:
         if set_name not in applicable_sets:
             continue
@@ -656,11 +719,10 @@ def scan_file(filepath: str, source: str, target: str, is_serverless: bool) -> l
             regex = re.compile(pat["regex"])
             skip_regex = re.compile(pat["skip_if"]) if pat.get("skip_if") else None
 
-            for i, line in enumerate(lines, 1):
+            for i, line in enumerate(lines, line_offset):
                 if regex.search(line):
                     if skip_regex and skip_regex.search(line):
                         continue
-                    # Avoid duplicate findings on same line/category
                     findings.append(Finding(
                         file=filepath,
                         line=i,
@@ -671,8 +733,53 @@ def scan_file(filepath: str, source: str, target: str, is_serverless: bool) -> l
                         pattern_matched=line.strip()[:200],
                         fix_suggestion=pat.get("fix", ""),
                     ))
-
     return findings
+
+
+def scan_file(filepath: str, source: str, target: str, is_serverless: bool) -> list[Finding]:
+    """Scan a single file for breaking change patterns.
+
+    For .ipynb files, extracts code cells and scans each cell with the
+    appropriate pattern sets based on the cell's language (python/sql/scala).
+    """
+    findings = []
+    ext = Path(filepath).suffix.lower()
+    applicable_sets = FILE_EXTENSIONS.get(ext, [])
+
+    if not applicable_sets:
+        return findings
+
+    # --- Jupyter notebook handling ---
+    if ext == ".ipynb":
+        cells = _extract_notebook_cells(filepath)
+        if not cells:
+            return findings
+
+        lang_to_sets = {
+            "python": ["SQL", "CONFIG", "PYTHON", "STREAMING", "DELTA"],
+            "sql": ["SQL", "DELTA"],
+            "scala": ["SQL", "CONFIG", "SCALA", "STREAMING", "DELTA"],
+        }
+
+        for line_offset, lang, cell_source in cells:
+            cell_sets = lang_to_sets.get(lang, [])
+            if not cell_sets:
+                continue
+            cell_lines = cell_source.splitlines(True)
+            findings.extend(_scan_lines(
+                filepath, cell_lines, line_offset,
+                cell_sets, source, target, is_serverless,
+            ))
+        return findings
+
+    # --- Regular file handling ---
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except (OSError, IOError):
+        return findings
+
+    return _scan_lines(filepath, lines, 1, applicable_sets, source, target, is_serverless)
 
 
 def scan_directory(path: str, source: str, target: str, is_serverless: bool) -> ScanReport:
