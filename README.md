@@ -1,76 +1,158 @@
-# PR: Add `/dbr-upgrade` skill to fe-workflows
+# DBR Upgrade Scanner
 
-## Summary
+Automated code scanner for Databricks Runtime (DBR) version migrations. Detects breaking changes, deprecated APIs, and incompatible patterns across all DBR LTS versions and serverless environment versions.
 
-- Adds a comprehensive DBR (Databricks Runtime) upgrade assistant skill that scans customer code for breaking changes, refactors incompatible patterns, and generates migration plans
-- Supports all LTS version pairs (11.3 through 18.0) and serverless environment versions (v1-v5)
-- Includes an automated Python scanner (700+ lines, 60+ detection rules) with zero external dependencies
-- Addresses the #1 customer pain point identified from Slack analysis: DBR upgrade breaking changes
+## Features
 
-## Type of Change
+- **60+ detection rules** covering SQL, Python, Scala, Spark configs, streaming, Delta protocol, and ML libraries
+- **All LTS transitions**: 11.3 / 13.3 / 14.3 / 15.4 / 16.4 / 17.3 / 18.0
+- **Serverless migration**: detects RDD usage, DBFS mounts, init scripts, unsupported configs, cache APIs, and more
+- **Jupyter notebook support**: parses `.ipynb` files, extracting Python, SQL, and Scala cells with magic command detection
+- **Version-aware filtering**: only flags issues relevant to your specific source-to-target transition
+- **Zero dependencies**: pure Python 3.9+, no pip install required
+- **Structured output**: human-readable console report + JSON for automation
 
-- [x] New feature: `/dbr-upgrade` skill for automated DBR version migration analysis
-- [ ] Bug fix
-- [ ] Enhancement to existing feature
-- [ ] Breaking change
+## Supported Version Transitions
 
-## AI Assistance
+| LTS Version | Spark | Delta Lake | Python | Java | Scala |
+|---|---|---|---|---|---|
+| 11.3 LTS | 3.3.0 | 2.1.0 | 3.9 | Zulu 8 | 2.12 |
+| 13.3 LTS | 3.4.1 | 2.4.0 | 3.10 | Zulu 8 | 2.12 |
+| 14.3 LTS | 3.5.0 | 3.1.0 | 3.10 | Zulu 8 | 2.12 |
+| 15.4 LTS | 3.5.0 | 3.2.0 | 3.11 | Zulu 8 | 2.12 |
+| 16.4 LTS | 3.5.2 | 3.3.1 | 3.12 | Zulu 17 | 2.12/2.13 |
+| 17.3 LTS | 4.0.0 | 4.0.0 | 3.12 | Zulu 17 | 2.13 only |
 
-This skill was developed using Claude Code (Opus) with the following approach:
-- Research phase: Searched Databricks docs, Spark migration guides, and release notes across all LTS versions via web search
-- Analyzed Slack conversations to identify the most common customer pain points with DBR upgrades
-- Iteratively built and tested the scanner, fixing false positives (ANSI arithmetic regex narrowing) and detection gaps (Scala patterns, MLflow regex, pandas append regex)
-- Unit test suite developed and run to 98/98 pass rate
+| Serverless Env | Equivalent DBR | Python |
+|---|---|---|
+| v1 | ~14.3 | 3.10 |
+| v2 | ~15.4 | 3.11 |
+| v3 | ~16.4 | 3.12 |
+| v4 | ~17.3 | 3.12 |
+| v5 | ~18.0 | 3.12 |
 
-## Testing
+## Usage
 
-### Unit Tests: 98/98 pass
+```bash
+# Scan for upgrade from DBR 13.3 to 17.3
+python3 resources/dbr_upgrade_scanner.py \
+  --source-dbr 13.3 \
+  --target-dbr 17.3 \
+  --path /path/to/code
+
+# Scan for serverless migration
+python3 resources/dbr_upgrade_scanner.py \
+  --source-dbr 15.4 \
+  --target-dbr serverless-v4 \
+  --path /path/to/notebooks
+
+# Save JSON report
+python3 resources/dbr_upgrade_scanner.py \
+  --source-dbr 11.3 \
+  --target-dbr 16.4 \
+  --path ./src \
+  --output report.json
 ```
-Ran 98 tests in 0.090s — OK
+
+## What It Detects
+
+### Severity Levels
+
+| Severity | Meaning |
+|---|---|
+| **BLOCKER** | Code will fail at runtime or produce wrong results |
+| **WARNING** | Behavior change that may affect correctness in edge cases |
+| **INFO** | Deprecation or style change; code still works |
+| **SERVERLESS_BLOCKER** | Pattern incompatible with serverless compute |
+
+### Detection Categories
+
+| Category | Examples |
+|---|---|
+| **ANSI mode** (17.3+) | Arithmetic overflow, invalid CAST, array OOB now throw exceptions |
+| **Removed functions** | `input_file_name()` (use `_metadata.file_name`) |
+| **Removed syntax** | `!` operator as NOT synonym (use `NOT`) |
+| **Removed configs** | `spark.sql.legacy.parquet.*RebaseMode*` configs |
+| **Python removals** | `distutils` (3.12), `imp` module (3.12) |
+| **Scala 2.13** | `JavaConverters` (use `jdk.CollectionConverters`), collection ordering |
+| **log4j migration** | log4j 1.x to 2.x (13.3+) |
+| **pandas 2.x** | `.append()` removed, Copy-on-Write behavior |
+| **numpy 2.x** | Type aliases removed (`np.bool`, `np.int`, `np.float`) |
+| **MLflow 2.x** | Stage-based model transitions deprecated |
+| **Delta protocol** | Irreversible table feature upgrades |
+| **Streaming** | Checkpoint compatibility, trigger restrictions |
+| **Serverless** | RDD APIs, DBFS mounts, init scripts, cache, custom Spark configs, env vars, Hive SerDe |
+
+### File Types Scanned
+
+`.py`, `.sql`, `.scala`, `.java`, `.ipynb`, `.properties`, `.yaml`, `.yml`, `.json`, `.cfg`, `.conf`
+
+## Example Output
+
+```
+======================================================================
+DBR UPGRADE SCAN REPORT: 13.3 → 17.3
+======================================================================
+Files scanned: 6
+Total findings: 89
+  BLOCKERS:            26
+  WARNINGS:            60
+  INFO:                3
+======================================================================
+
+--- BLOCKERS (Must Fix) ---
+
+  [BLOCKER] src/etl_pipeline.py:7
+    Category: REMOVED_CONFIG
+    Code:     spark.conf.set("spark.sql.legacy.parquet.int96RebaseModeInWrite", "CORRECTED")
+    Issue:    Legacy parquet rebase configs removed in Spark 4.0.
+    Fix:      Replace `spark.sql.legacy.parquet.X` with `spark.sql.parquet.X`.
+
+  [BLOCKER] src/queries.sql:19
+    Category: REMOVED_FUNCTION
+    Code:     SELECT input_file_name() FROM my_table;
+    Issue:    input_file_name() is removed in Spark 4.0 / DBR 17.3+.
+    Fix:      Replace with `_metadata.file_name`.
 ```
 
-Test coverage across 13 test classes:
-- TestVersionComparison (11 tests)
-- TestResolveTarget (5 tests)
-- TestSQLPatterns (17 tests)
-- TestConfigPatterns (10 tests)
-- TestPythonPatterns (22 tests)
-- TestScalaPatterns (9 tests)
-- TestStreamingPatterns (2 tests)
-- TestDeltaPatterns (2 tests)
-- TestDirectoryScanning (7 tests)
-- TestEmptyAndEdgeCases (6 tests)
-- TestServerlessCombined (2 tests)
-- TestSeverityCounts (1 test)
-- TestComplexCodebase (3 integration tests)
+## Project Structure
 
-### Integration Test: Complex DBR 12.2 Codebase
-Scanned 6 files (Python, SQL, Scala, properties, shell) totaling 570+ lines:
+```
+.
+├── resources/
+│   └── dbr_upgrade_scanner.py      # Automated scanner (700+ lines)
+├── references/
+│   ├── BREAKING_CHANGES.md          # Complete changes by version transition
+│   ├── CODE_PATTERNS.md             # Regex patterns for manual scanning
+│   ├── SERVERLESS_MIGRATION.md      # Serverless restrictions and migration guide
+│   └── LIBRARY_VERSIONS.md          # Python/Java/Scala/ML library matrix
+├── tests/
+│   └── test_dbr_upgrade_scanner.py  # 98 unit tests
+├── examples/                        # Sample DBR 12.2 codebase for testing
+│   ├── etl_pipeline.py
+│   ├── streaming_pipeline.py
+│   ├── sql_queries.sql
+│   ├── ml_training.py
+│   ├── scala_utils.scala
+│   ├── log4j.properties
+│   ├── test_notebook.ipynb
+│   └── init_scripts/
+└── SKILL.md                         # Claude Code skill definition
+```
 
-| Target | Blockers | Warnings | Info | Total |
-|---|---|---|---|---|
-| DBR 18.0 (classic) | 26 | 60 | 3 | 89 |
-| Serverless v5 | 65 | 68 | 3 | 136 |
+## Running Tests
 
-### Example Prompts Tested
-- "Scan my customer's code for breaking changes when upgrading from DBR 13.3 to 17.3"
-- "We need to migrate our notebooks from DBR 14.3 to serverless compute, what will break?"
+```bash
+cd tests && python3 -m unittest test_dbr_upgrade_scanner -v
+```
 
-## Files Changed
+## Reference Documentation
 
-### New files (skill)
-- `plugins/fe-workflows/skills/dbr-upgrade/SKILL.md` — Main skill definition (6-step workflow)
-- `plugins/fe-workflows/skills/dbr-upgrade/resources/dbr_upgrade_scanner.py` — Automated scanner
-- `plugins/fe-workflows/skills/dbr-upgrade/references/BREAKING_CHANGES.md` — Version-by-version breaking changes
-- `plugins/fe-workflows/skills/dbr-upgrade/references/CODE_PATTERNS.md` — Manual scan patterns
-- `plugins/fe-workflows/skills/dbr-upgrade/references/SERVERLESS_MIGRATION.md` — Serverless migration guide
-- `plugins/fe-workflows/skills/dbr-upgrade/references/LIBRARY_VERSIONS.md` — Library version matrix
+- [BREAKING_CHANGES.md](references/BREAKING_CHANGES.md) — Every breaking change across all LTS transitions
+- [SERVERLESS_MIGRATION.md](references/SERVERLESS_MIGRATION.md) — Complete serverless compute migration guide with 15 restriction categories
+- [CODE_PATTERNS.md](references/CODE_PATTERNS.md) — Grep-ready regex patterns for manual code review
+- [LIBRARY_VERSIONS.md](references/LIBRARY_VERSIONS.md) — Full library version matrix including ML runtime
 
-### Modified files
-- `plugins/fe-workflows/.claude-plugin/plugin.json` — Version bump 1.2.9 → 1.3.0
-- `.claude-plugin/marketplace.json` — Version bump 1.2.9 → 1.3.0
-- `evals/test-cases/skill-routing.yaml` — Added 2 eval test cases
+## License
 
-## Related Issues
-
-Addresses the #1 customer pain point from Slack analysis (last 2 months): DBR/Runtime upgrade breaking changes affecting customers including Live Nation, Toyota, Claritas, Capital One, Altana, and others.
+MIT
